@@ -1,0 +1,139 @@
+
+import numpy as np
+from scipy.sparse import csr_matrix
+import matplotlib.pyplot as plt
+
+MU_FRICCION = 0.0350
+GAMMA_UNI = 0.0100
+ALPHA_VACIO = 0.9965
+ALPHA_ECOMP = 1.0 / 137.035999
+GAMMA_ROBIN = 1.5000
+BETA_POZO = 0.1700
+PHI_AUREO = (1.0 + np.sqrt(5.0)) / 2.0
+
+MU_UNIF = MU_FRICCION + ALPHA_ECOMP
+LAMBDA_LOG = float(np.log(1.0 / GAMMA_UNI))
+OMEGA_GARGANTA = ALPHA_VACIO - (LAMBDA_LOG * MU_UNIF)
+VENTANA_AUREA = 1.0 / (PHI_AUREO ** 2)
+
+anios_econ = np.linspace(1970.0, 2050.0, 321)
+dt = float(anios_econ.item(1) - anios_econ.item(0))
+
+demanda_exergia = 0.45 + 0.75 * ((anios_econ - 1970.0) / 80.0) ** 1.35
+pib_neoclasico = 100.0 * np.exp(0.028 * (anios_econ - 1970.0))
+
+pib_biofisico_u4 = np.zeros_like(anios_econ)
+biocapacidad_u4 = np.zeros_like(anios_econ)
+pib_act = 100.0
+bio_act = 100.0
+anio_overshoot = None
+anio_pico_pib = None
+
+for i, t in enumerate(anios_econ):
+    dem = float(demanda_exergia.item(i))
+    pib_biofisico_u4.put(i, pib_act)
+    biocapacidad_u4.put(i, bio_act)
+    
+    if dem > OMEGA_GARGANTA and anio_overshoot is None:
+        anio_overshoot = float(t)
+        
+    if dem > OMEGA_GARGANTA:
+        exceso = dem - OMEGA_GARGANTA
+        beta_ec = max(BETA_POZO, ALPHA_VACIO * ((1.0 + 18.0 * (exceso ** 2)) ** (-MU_UNIF * 15.0)))
+    else:
+        beta_ec = ALPHA_VACIO
+        
+    erosion_bio = max(0.0, dem - OMEGA_GARGANTA) * (1.0 + (ALPHA_VACIO - beta_ec) * 2.2) * 1.45
+    regen_bio = (100.0 - bio_act) * (beta_ec / ALPHA_VACIO) * 0.04
+    bio_act = float(np.clip(bio_act + (regen_bio - erosion_bio) * dt, 15.0, 100.0))
+    
+    crecimiento_neto = (0.028 * (bio_act / 100.0) * (beta_ec / ALPHA_VACIO)) - (0.042 * max(0.0, dem - OMEGA_GARGANTA) ** 1.6)
+    pib_act = pib_act * (1.0 + crecimiento_neto * dt)
+
+idx_pico = int(np.argmax(pib_biofisico_u4))
+anio_pico_pib = float(anios_econ.item(idx_pico))
+brecha_neoclasica_2050 = (float(pib_neoclasico.item(-1)) - float(pib_biofisico_u4.item(-1))) / float(pib_neoclasico.item(-1)) * 100.0
+
+n_bancos = 40
+pos_b = np.linspace(0.0, 1.0, n_bancos)
+dist_b = np.abs(pos_b[:, None] - pos_b[None, :])
+
+apalancamiento = np.linspace(0.10, 1.25, 90)
+gap_financiero = []
+
+for apal in apalancamiento:
+    if apal < OMEGA_GARGANTA:
+        torsion_fin = (apal ** 2) * 1.2e7
+        acople_liq = 1.0 - 0.12 * (apal / OMEGA_GARGANTA)
+    else:
+        torsion_fin = ((apal / OMEGA_GARGANTA) ** 6.5) * 9.5e10
+        acople_liq = np.maximum(0.04, 0.88 * np.exp(-13.5 * (apal - OMEGA_GARGANTA)))
+        
+    b_nod = np.clip(ALPHA_VACIO * ((1.0 + torsion_fin * ((pos_b - 0.5) ** 2)) ** (-MU_UNIF)), BETA_POZO, ALPHA_VACIO)
+    filas, cols, vals = [], [], []
+    for r in range(n_bancos):
+        for c in range(n_bancos):
+            d_ij = float(dist_b.item((r, c)))
+            if r != c and d_ij <= 0.22:
+                a_ij = 0.5 * (float(b_nod.item(r)) + float(b_nod.item(c))) * ((1.0 + GAMMA_ROBIN * (d_ij ** 2)) ** (-MU_FRICCION))
+                l_ij = 1.0 / ((d_ij + 1e-4) ** a_ij)
+                if (r < 20 and c >= 20) or (r >= 20 and c < 20):
+                    l_ij *= acople_liq
+                filas.append(r); cols.append(c); vals.append(l_ij)
+    A = csr_matrix((vals, (filas, cols)), shape=(n_bancos, n_bancos)).toarray()
+    gr = np.sum(A, axis=1) + 1e-12
+    D_is = np.diag(1.0 / np.sqrt(gr))
+    L_n = np.eye(n_bancos) - (D_is @ A @ D_is)
+    gap_financiero.append(float((np.sort(np.real(np.linalg.eigvalsh(L_n))) / 2.0).item(1)))
+
+gap_fin_norm = np.minimum(np.array(gap_financiero) / float(gap_financiero[0]) * 100.0, 100.0)
+apal_crisis = float(apalancamiento.item(int(np.flatnonzero(gap_fin_norm < 50.0).item(0))))
+
+print("=" * 78)
+print("   ECONOMÍA BIOFÍSICA Y TERMODINÁMICA ECOLÓGICA (MODELO U4 - v14.0)")
+print("=" * 78)
+print(f"1. LÍMITES TERMODINÁMICOS DEL CRECIMIENTO:")
+print(f"   Cruce Umbral Sobregiro (Ω_garganta)   : Año {anio_overshoot:.1f} (Demanda exergía > 0.8017)")
+print(f"   Inflexión Producto Real Biofísico U4  : Año {anio_pico_pib:.1f} (Freno subdifusivo β -> 0.1700)")
+print(f"--> ESPEJISMO NEOCLÁSICO AL AÑO 2050      : -{brecha_neoclasica_2050:.1f} % de sobreestimación sin límites físicos")
+print("-" * 78)
+print(f"2. CONTAGIO FINANCIERO Y RESILIENCIA EN RED CSR:")
+print(f"--> UMBRAL COLAPSO LIQUIDEZ SISTÉMICA (λ₂): Apalancamiento = {apal_crisis:.3f} (Ventana óptima = {VENTANA_AUREA:.3f})")
+print("=" * 78)
+
+fig1 = plt.figure(figsize=(13.5, 4.9), dpi=300)
+
+ax1 = fig1.add_subplot(1, 2, 1)
+ax1.plot(anios_econ, pib_neoclasico, '--', color='gray', lw=2.0, label='Modelo Neoclásico (Crecimiento Exponencial Infinito)')
+ax1.plot(anios_econ, pib_biofisico_u4, '-', color='navy', lw=2.5, label='Producto Real Biofísico $U_4$ (Límite Exergía + Robin)')
+ax1.plot(anios_econ, biocapacidad_u4 * 3.0, ':', color='forestgreen', lw=2.2, label='Biocapacidad Planetaria Escalada ($A_{int}$)')
+ax1.axvline(anio_overshoot, color='crimson', ls='--', lw=1.6, label=f'Cruce Garganta $\\Omega$ ({anio_overshoot:.0f})')
+ax1.set_title('A. Espejismo Neoclásico vs. Economía Biofísica ($U_4$)')
+ax1.set_xlabel('Año'); ax1.set_ylabel('Índice Económico / Biofísico [u.a.]')
+ax1.set_ylim(0, 980); ax1.legend(fontsize=7.4, loc='upper left'); ax1.grid(True, alpha=0.3)
+
+ax2 = fig1.add_subplot(1, 2, 2)
+ax2.plot(anios_econ, demanda_exergia, '-', color='darkorange', lw=2.5, label='Tasa Extracción Exergía Global')
+ax2.axhline(OMEGA_GARGANTA, color='crimson', ls='--', lw=1.7, label=f'Invariante de Garganta ($\\Omega$ = {OMEGA_GARGANTA:.4f})')
+ax2.axhline(VENTANA_AUREA, color='forestgreen', ls=':', lw=1.8, label=f'Ventana Óptima Sostenible ($1/\\phi^2$ = {VENTANA_AUREA:.3f})')
+ax2.set_title('B. Extracción de Exergía y Ventana de Sostenibilidad')
+ax2.set_xlabel('Año'); ax2.set_ylabel('Intensidad Relativa de Flujo Exergético')
+ax2.set_ylim(0.2, 1.3); ax2.legend(fontsize=7.6, loc='upper left'); ax2.grid(True, alpha=0.3)
+
+plt.tight_layout()
+plt.savefig('fig1_v14_economia_biofisica_overshoot.png', dpi=300)
+plt.close(fig1)
+
+fig2 = plt.figure(figsize=(12.5, 4.7), dpi=300)
+ax2a = fig2.add_subplot(1, 1, 1)
+ax2a.plot(apalancamiento, gap_fin_norm, '-', color='purple', lw=2.6, label='Conectividad Espectral Red Financiera $\\lambda_2$ [%]')
+ax2a.axvline(VENTANA_AUREA, color='forestgreen', ls=':', lw=1.8, label=f'Anclaje Exergético Óptimo ($1/\\phi^2$ = {VENTANA_AUREA:.3f})')
+ax2a.axvline(apal_crisis, color='crimson', ls='--', lw=1.8, label=f'Cierre Espectral / Crisis Sistémica ({apal_crisis:.3f})')
+ax2a.axhline(50.0, color='gray', ls='-.', lw=1.4, label='Umbral Crítico Contagio Interbancario (50%)')
+ax2a.set_title('Contagio Sistémico y Colapso de Liquidez en Redes Financieras Desacopladas ($U_4$)')
+ax2a.set_xlabel('Ratio Apalancamiento Financiero / Exergía Real [u.a.]'); ax2a.set_ylabel('Integridad Espectral de Red $\\lambda_2$ [%]')
+ax2a.set_ylim(0, 110); ax2a.legend(fontsize=8.0, loc='lower left'); ax2a.grid(True, alpha=0.3)
+
+plt.tight_layout()
+plt.savefig('fig2_v14_crisis_sistemica_red_csr.png', dpi=300)
+plt.close(fig2)
